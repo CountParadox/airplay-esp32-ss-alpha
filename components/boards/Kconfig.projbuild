@@ -29,6 +29,10 @@ menu "Board Configuration"
             bool "Esparagus Audio Brick (ESP32-S3, TAS58xx)"
             depends on IDF_TARGET_ESP32S3
 
+        config BOARD_SS_ALPHA_1
+            bool "SS-ALPHA-1 (ESP32-S3 + W5500 Ethernet)"
+            depends on IDF_TARGET_ESP32S3
+
         config BOARD_WAVESHARE_ESP32P4
             bool "Waveshare ESP32-P4 Module Dev Kit"
             depends on IDF_TARGET_ESP32P4
@@ -54,6 +58,7 @@ menu "Board Configuration"
         default "waveshare-esp32p4" if BOARD_WAVESHARE_ESP32P4
         default "esparagus-audio-brick" if BOARD_ESPARAGUS_LOUDER
         default "esparagus-audio-brick" if BOARD_ESPARAGUS_LOUDER_S3
+        default "ss-alpha-1" if BOARD_SS_ALPHA_1
 
     config BOARD_SQUEEZEAMP_COMMON
         bool
