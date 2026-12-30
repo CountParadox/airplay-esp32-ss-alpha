@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <string.h>
@@ -34,9 +37,6 @@ typedef struct __attribute__((packed)) {
 #define TIMING_INTERVAL_MS  3000 // Send request every 3 seconds
 
 #define NTP_STACK_SIZE 3072
-
-static StaticTask_t s_ntp_tcb;
-static StackType_t s_ntp_stack[NTP_STACK_SIZE / sizeof(StackType_t)];
 
 // Timing state
 static struct {
@@ -200,8 +200,8 @@ static void ntp_task(void *pvParameters) {
 
     // Check for response (with short timeout)
     addr_len = sizeof(src_addr);
-    int len = recvfrom(ntp.socket, packet, sizeof(packet), 0,
-                       (struct sockaddr *)&src_addr, &addr_len);
+    ssize_t len = recvfrom(ntp.socket, packet, sizeof(packet), 0,
+                           (struct sockaddr *)&src_addr, &addr_len);
 
     if (len < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -227,6 +227,13 @@ static void ntp_task(void *pvParameters) {
   vTaskDelete(NULL);
 }
 
+static bool ntp_wait_for_task_stopped(int timeout_ticks) {
+  while (ntp.task_handle != NULL && timeout_ticks-- > 0) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return ntp.task_handle == NULL;
+}
+
 esp_err_t ntp_clock_start_client(uint32_t remote_ip, uint16_t remote_port) {
   if (ntp.running) {
     // If already running to same target, keep going
@@ -236,6 +243,17 @@ esp_err_t ntp_clock_start_client(uint32_t remote_ip, uint16_t remote_port) {
     }
     // Stop existing and restart with new target
     ntp_clock_stop();
+    if (!ntp_wait_for_task_stopped(20)) {
+      ESP_LOGE(TAG, "Previous NTP task did not stop");
+      return ESP_ERR_INVALID_STATE;
+    }
+  }
+  if (ntp.task_handle != NULL) {
+    ESP_LOGW(TAG, "NTP task still stopping, waiting");
+    if (!ntp_wait_for_task_stopped(20)) {
+      ESP_LOGE(TAG, "NTP task still active");
+      return ESP_ERR_INVALID_STATE;
+    }
   }
 
   ntp.socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -263,10 +281,10 @@ esp_err_t ntp_clock_start_client(uint32_t remote_ip, uint16_t remote_port) {
   memset(ntp.dispersions, 0, sizeof(ntp.dispersions));
   ntp.running = true;
 
-  ntp.task_handle = xTaskCreateStatic(ntp_task, "ntp_clock",
-                                      NTP_STACK_SIZE / sizeof(StackType_t),
-                                      NULL, 5, s_ntp_stack, &s_ntp_tcb);
-  if (ntp.task_handle == NULL) {
+  ntp.task_handle = NULL;
+  BaseType_t task_ret = xTaskCreate(ntp_task, "ntp_clock", NTP_STACK_SIZE, NULL,
+                                    5, &ntp.task_handle);
+  if (task_ret != pdPASS || ntp.task_handle == NULL) {
     ESP_LOGE(TAG, "Failed to create NTP task");
     close(ntp.socket);
     ntp.socket = -1;
@@ -293,9 +311,8 @@ void ntp_clock_stop(void) {
   }
 
   if (ntp.task_handle) {
-    // Wait for task to finish
-    for (int i = 0; i < 20 && ntp.task_handle != NULL; i++) {
-      vTaskDelay(pdMS_TO_TICKS(50));
+    if (!ntp_wait_for_task_stopped(20)) {
+      ESP_LOGW(TAG, "NTP task did not exit within timeout");
     }
   }
 

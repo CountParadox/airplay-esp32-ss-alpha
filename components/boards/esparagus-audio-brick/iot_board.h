@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 #include "board_common.h"
@@ -33,6 +36,8 @@
 #define BOARD_SPKFAULT_GPIO   CONFIG_SPKFAULT_GPIO
 #define BOARD_MUTE_GPIO       CONFIG_MUTE_GPIO
 #define BOARD_MUTE_GPIO_LEVEL CONFIG_MUTE_GPIO_LEVEL
+#define BOARD_DAC_PDN_GPIO    CONFIG_DAC_PDN_GPIO
+#define BOARD_DAC_PDN2_GPIO   CONFIG_DAC_PDN2_GPIO
 
 // Battery monitoring
 #define BOARD_BAT_CHANNEL CONFIG_BAT_CHANNEL

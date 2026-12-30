@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdbool.h>
@@ -17,9 +20,11 @@
 
 #define BUFFERED_AUDIO_PACKET_SIZE 8192
 #define AUDIO_BUFFERED_STACK_SIZE  4096
-
-static StaticTask_t s_buffered_tcb;
-static StackType_t *s_buffered_stack;
+// Bounded hand-off to the decode worker.  Long enough to ride out a decode
+// hiccup, short enough that a wedged decoder cannot block stream teardown.
+#define BUFFERED_ENQUEUE_TIMEOUT_MS 200U
+// The lwIP core; core 1 is reserved for decode and I2S playback.
+#define AUDIO_BUFFERED_TASK_CORE 0
 
 static const char *TAG = "audio_buf";
 
@@ -79,6 +84,15 @@ static void buffered_audio_task(void *pvParameters) {
     struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
     setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    // Socket receive buffer: match lwIP's TCP receive window so the kernel
+    // buffer can hold exactly what the TCP window allows in flight.  A larger
+    // SO_RCVBUF (e.g. the old 65536) accumulates stale audio data that must
+    // drain through the RTP gates on every track skip, adding transition
+    // latency.  Keeping it at TCP_WND ties both knobs to a single sdkconfig
+    // value (CONFIG_LWIP_TCP_WND_DEFAULT).
+    int rcvbuf = CONFIG_LWIP_TCP_WND_DEFAULT;
+    setsockopt(client_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
     uint8_t *packet = state->buffered_recv_buffer;
     if (!packet) {
       packet = heap_caps_malloc(BUFFERED_AUDIO_PACKET_SIZE,
@@ -96,10 +110,14 @@ static void buffered_audio_task(void *pvParameters) {
     }
 
     while (stream->running) {
-      // Back-pressure: if buffer is nearly full, pause reading to let TCP
-      // flow control slow down the sender. This prevents buffer overflow
-      // and keeps frames in order.
-      while (audio_buffer_is_nearly_full(&state->buffer) && stream->running) {
+      // Back-pressure: with the decode queue nearly full, pause reading and
+      // let TCP flow control slow the sender.  Only the queue counts: the
+      // decoder waits on the timeline behind it, and the queue is deep enough
+      // to take a sender's whole send-ahead beyond the timeline, so the socket
+      // stays drained.  Segments left unread would pin Wi-Fi RX buffers for
+      // as long as a pause lasts, and the receive window is many of them wide.
+      while (stream->running &&
+             audio_decode_worker_is_nearly_full(state->decode_worker)) {
         vTaskDelay(pdMS_TO_TICKS(10));
       }
 
@@ -126,6 +144,23 @@ static void buffered_audio_task(void *pvParameters) {
       uint32_t timestamp =
           (packet[4] << 24) | (packet[5] << 16) | (packet[6] << 8) | packet[7];
 
+      // Snapshot the epoch before the gate so a seek that lands between the
+      // gate and the decode invalidates this packet rather than letting it
+      // reach the timeline of the new segment.
+      const uint32_t epoch = audio_epoch_get(&state->engine_v2.epoch);
+      (void)__atomic_add_fetch(&state->engine_v2.diag_rx_packets, 1U,
+                               __ATOMIC_RELAXED);
+
+      // Drop stale pre-seek/old-track packets before AES and AAC work.  The
+      // bytes still have to be drained from TCP (done above), but they no
+      // longer consume decoder time or enter the PCM ring buffer.
+      if (!audio_stream_accept_timestamp(state, timestamp)) {
+        state->stats.packets_dropped++;
+        (void)__atomic_add_fetch(&state->engine_v2.diag_gate_drops, 1U,
+                                 __ATOMIC_RELAXED);
+        continue;
+      }
+
       uint8_t *decrypted = state->decrypt_buffer;
       size_t decrypt_capacity = state->decrypt_buffer_size;
       if (!decrypted) {
@@ -147,9 +182,29 @@ static void buffered_audio_task(void *pvParameters) {
       state->blocks_read++;
       state->blocks_read_in_sequence++;
 
-      if (!audio_stream_process_frame(state, timestamp, decrypted,
-                                      (size_t)decrypted_len)) {
+      // Hand the access unit to the decode worker.  Decoding on this task
+      // would stall the TCP reader for the duration of every AAC frame, which
+      // is what previously turned a transient decode hiccup into dropped
+      // packets and a visible gap.
+      const audio_encoded_packet_t encoded = {
+          .epoch = epoch,
+          .rtp_timestamp = timestamp,
+          .payload = decrypted,
+          .payload_len = (size_t)decrypted_len,
+          .prime_mute = audio_stream_aac_prime_mute_wanted(state),
+      };
+
+      const audio_decode_enqueue_result_t enq = audio_decode_worker_enqueue(
+          state->decode_worker, &encoded, BUFFERED_ENQUEUE_TIMEOUT_MS);
+      if (enq == AUDIO_DECODE_ENQUEUE_OK) {
+        (void)__atomic_add_fetch(&state->engine_v2.diag_enqueue_ok, 1U,
+                                 __ATOMIC_RELAXED);
+      } else {
         state->stats.packets_dropped++;
+        (void)__atomic_add_fetch(enq == AUDIO_DECODE_ENQUEUE_RETRY
+                                     ? &state->engine_v2.diag_enqueue_retries
+                                     : &state->engine_v2.diag_queue_drops,
+                                 1U, __ATOMIC_RELAXED);
       }
     }
 
@@ -161,11 +216,26 @@ static void buffered_audio_task(void *pvParameters) {
   vTaskDelete(NULL);
 }
 
+static bool buffered_wait_for_task_stopped(audio_receiver_state_t *state,
+                                           int timeout_ticks) {
+  while (state->buffered_task_handle && timeout_ticks-- > 0) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return state->buffered_task_handle == NULL;
+}
+
 static esp_err_t buffered_start(audio_stream_t *stream, uint16_t port) {
   audio_receiver_state_t *state = audio_stream_state(stream);
   if (stream->running) {
     ESP_LOGI(TAG, "Buffered audio already running, continuing");
     return ESP_OK;
+  }
+  if (state->buffered_task_handle) {
+    ESP_LOGW(TAG, "Buffered audio task still stopping, waiting");
+    if (!buffered_wait_for_task_stopped(state, 20)) {
+      ESP_LOGW(TAG, "Buffered audio task still active");
+      return ESP_ERR_INVALID_STATE;
+    }
   }
 
   uint16_t bound_port = port;
@@ -178,30 +248,13 @@ static esp_err_t buffered_start(audio_stream_t *stream, uint16_t port) {
 
   stream->running = true;
 
-  // Allocate stack from SPIRAM on first use — the buffered task only does
-  // socket I/O and decryption, no SPI flash access, so SPIRAM is safe.
-  // This avoids competing with BT/WiFi/display for scarce internal DRAM.
-  if (!s_buffered_stack) {
-    s_buffered_stack = heap_caps_malloc(AUDIO_BUFFERED_STACK_SIZE,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_buffered_stack) {
-      // Fallback to any available memory
-      s_buffered_stack = malloc(AUDIO_BUFFERED_STACK_SIZE);
-    }
-    if (!s_buffered_stack) {
-      ESP_LOGE(TAG, "Failed to allocate buffered audio stack");
-      close(state->buffered_listen_socket);
-      state->buffered_listen_socket = -1;
-      stream->running = false;
-      return ESP_ERR_NO_MEM;
-    }
-  }
-
-  state->buffered_task_handle =
-      xTaskCreateStatic(buffered_audio_task, "buff_audio",
-                        AUDIO_BUFFERED_STACK_SIZE / sizeof(StackType_t), stream,
-                        5, s_buffered_stack, &s_buffered_tcb);
-  if (!state->buffered_task_handle) {
+  state->buffered_task_handle = NULL;
+  // Kept on the lwIP core so it does not migrate onto core 1 and compete with
+  // the decoder and the I2S playback task.
+  BaseType_t task_ret = xTaskCreatePinnedToCore(
+      buffered_audio_task, "buff_audio", AUDIO_BUFFERED_STACK_SIZE, stream, 5,
+      &state->buffered_task_handle, AUDIO_BUFFERED_TASK_CORE);
+  if (task_ret != pdPASS || !state->buffered_task_handle) {
     ESP_LOGE(TAG, "Failed to create buffered audio task");
     close(state->buffered_listen_socket);
     state->buffered_listen_socket = -1;
@@ -209,12 +262,22 @@ static esp_err_t buffered_start(audio_stream_t *stream, uint16_t port) {
     return ESP_FAIL;
   }
 
+  // Worst-case memory snapshot: buffered streaming is the heaviest concurrent
+  // load (WiFi + lwip + decoder + PCM ring, plus BT controller resident on
+  // squeezeamp-bt).  Use this to size WiFi/TCP buffers without risking OOM.
+  ESP_LOGI(TAG,
+           "Buffered start: free heap %lu DRAM (largest block %lu), "
+           "%lu SPIRAM",
+           (unsigned long)heap_caps_get_free_size(AUDIO_DRAM_CAPS),
+           (unsigned long)heap_caps_get_largest_free_block(AUDIO_DRAM_CAPS),
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+
   return ESP_OK;
 }
 
 static void buffered_stop(audio_stream_t *stream) {
   audio_receiver_state_t *state = audio_stream_state(stream);
-  if (!stream->running) {
+  if (!stream->running && !state->buffered_task_handle) {
     return;
   }
 
@@ -230,11 +293,10 @@ static void buffered_stop(audio_stream_t *stream) {
     state->buffered_listen_socket = -1;
   }
 
-  if (state->buffered_task_handle) {
-    vTaskDelay(pdMS_TO_TICKS(300));
-    state->buffered_task_handle = NULL;
+  if (!buffered_wait_for_task_stopped(state, 20)) {
+    ESP_LOGW(TAG, "Buffered audio task did not exit within timeout");
+    return;
   }
-  task_free_spiram(&state->buffered_task_mem);
 
   if (state->buffered_recv_buffer) {
     heap_caps_free(state->buffered_recv_buffer);
@@ -259,6 +321,11 @@ static void buffered_destroy(audio_stream_t *stream) {
   }
 
   buffered_stop(stream);
+  audio_receiver_state_t *state = audio_stream_state(stream);
+  if (state->buffered_task_handle) {
+    ESP_LOGW(TAG, "Leaking buffered stream because task shutdown timed out");
+    return;
+  }
   free(stream);
 }
 

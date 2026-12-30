@@ -1,14 +1,29 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "rtsp_message.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 
 #include "esp_log.h"
 #include "rtsp_crypto.h"
+#include "settings.h"
 
 static const char *TAG = "rtsp_message";
+
+// A classic sender reads the source version here too, not just in the mDNS TXT
+// record, and rejects an AirPlay 2 one. Answer per-connection: a v2 receiver
+// still has to speak 105.1 to a classic sender that found it anyway.
+static const char *rtsp_server_header(const rtsp_conn_t *conn) {
+  const bool classic =
+      (conn && conn->protocol_version == 1) || settings_airplay_v1();
+  return classic ? "Server: AirTunes/105.1\r\n"
+                 : "Server: AirTunes/377.40.00\r\n";
+}
 
 const uint8_t *rtsp_find_header_end(const uint8_t *data, size_t len) {
   for (size_t i = 0; i + 3 < len; i++) {
@@ -63,7 +78,9 @@ void rtsp_parse_transport(const char *request, uint16_t *control_port,
     *timing_port = 0;
   }
 
-  const char *transport = strstr(request, "Transport:");
+  // RTSP header names and Transport-header parameter names are
+  // case-insensitive (RFC 2326), so match accordingly.
+  const char *transport = strcasestr(request, "Transport:");
   if (!transport) {
     return;
   }
@@ -75,13 +92,13 @@ void rtsp_parse_transport(const char *request, uint16_t *control_port,
   }
 
   // Parse control_port
-  const char *cp = strstr(transport, "control_port=");
+  const char *cp = strcasestr(transport, "control_port=");
   if (cp && cp < line_end && control_port) {
     *control_port = (uint16_t)strtoul(cp + 13, NULL, 10);
   }
 
   // Parse timing_port
-  const char *tp = strstr(transport, "timing_port=");
+  const char *tp = strcasestr(transport, "timing_port=");
   if (tp && tp < line_end && timing_port) {
     *timing_port = (uint16_t)strtoul(tp + 12, NULL, 10);
   }
@@ -100,8 +117,24 @@ int rtsp_request_parse(const uint8_t *data, size_t len, rtsp_request_t *req) {
     return -1;
   }
 
-  // Parse first line: METHOD PATH PROTOCOL
-  if (sscanf((const char *)data, "%31s %255s", req->method, req->path) < 1) {
+  // Parse first line: METHOD PATH PROTOCOL.  The socket buffer is not
+  // guaranteed to be NUL-terminated, so copy only the request line.
+  const uint8_t *line_end = memchr(data, '\n', (size_t)(header_end - data));
+  if (!line_end) {
+    return -1;
+  }
+  size_t line_len = (size_t)(line_end - data);
+  if (line_len > 0 && data[line_len - 1] == '\r') {
+    line_len--;
+  }
+  char first_line[320];
+  if (line_len >= sizeof(first_line)) {
+    return -1;
+  }
+  memcpy(first_line, data, line_len);
+  first_line[line_len] = '\0';
+  if (sscanf(first_line, "%31s %255s %15s", req->method, req->path,
+             req->protocol) < 2) {
     return -1;
   }
 
@@ -142,40 +175,35 @@ int rtsp_send_response(int socket, rtsp_conn_t *conn, int status_code,
                        size_t body_len) {
   char header[1024];
   int header_len;
+  const char *server_hdr = rtsp_server_header(conn);
 
   if (extra_headers && body && body_len > 0) {
+    header_len = snprintf(header, sizeof(header),
+                          "RTSP/1.0 %d %s\r\n"
+                          "CSeq: %d\r\n%s%s"
+                          "Content-Length: %zu\r\n"
+                          "\r\n",
+                          status_code, status_text, cseq, server_hdr,
+                          extra_headers, body_len);
+  } else if (extra_headers) {
     header_len =
         snprintf(header, sizeof(header),
                  "RTSP/1.0 %d %s\r\n"
-                 "CSeq: %d\r\n"
-                 "Server: AirTunes/377.40.00\r\n"
-                 "%s"
-                 "Content-Length: %zu\r\n"
+                 "CSeq: %d\r\n%s%s"
                  "\r\n",
-                 status_code, status_text, cseq, extra_headers, body_len);
-  } else if (extra_headers) {
-    header_len = snprintf(header, sizeof(header),
-                          "RTSP/1.0 %d %s\r\n"
-                          "CSeq: %d\r\n"
-                          "Server: AirTunes/377.40.00\r\n"
-                          "%s"
-                          "\r\n",
-                          status_code, status_text, cseq, extra_headers);
+                 status_code, status_text, cseq, server_hdr, extra_headers);
   } else if (body && body_len > 0) {
     header_len = snprintf(header, sizeof(header),
                           "RTSP/1.0 %d %s\r\n"
-                          "CSeq: %d\r\n"
-                          "Server: AirTunes/377.40.00\r\n"
+                          "CSeq: %d\r\n%s"
                           "Content-Length: %zu\r\n"
                           "\r\n",
-                          status_code, status_text, cseq, body_len);
+                          status_code, status_text, cseq, server_hdr, body_len);
   } else {
     header_len = snprintf(header, sizeof(header),
                           "RTSP/1.0 %d %s\r\n"
-                          "CSeq: %d\r\n"
-                          "Server: AirTunes/377.40.00\r\n"
-                          "\r\n",
-                          status_code, status_text, cseq);
+                          "CSeq: %d\r\n%s\r\n",
+                          status_code, status_text, cseq, server_hdr);
   }
 
   // Build complete response
@@ -217,11 +245,11 @@ int rtsp_send_http_response(int socket, rtsp_conn_t *conn, int status_code,
   int header_len = snprintf(header, sizeof(header),
                             "HTTP/1.1 %d %s\r\n"
                             "Content-Type: %s\r\n"
-                            "Content-Length: %zu\r\n"
-                            "Server: AirTunes/377.40.00\r\n"
+                            "Content-Length: %zu\r\n%s"
                             "CSeq: 1\r\n"
                             "\r\n",
-                            status_code, status_text, content_type, body_len);
+                            status_code, status_text, content_type, body_len,
+                            rtsp_server_header(conn));
 
   // Build complete response
   size_t total_len = (size_t)header_len + body_len;

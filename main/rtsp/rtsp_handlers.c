@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #include "rtsp_handlers.h"
 
 #include <arpa/inet.h>
@@ -12,7 +15,6 @@
 
 #include "esp_log.h"
 #include "esp_mac.h"
-#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sodium.h"
@@ -21,6 +23,7 @@
 #include "audio_receiver.h"
 #include "audio_stream.h"
 #ifdef CONFIG_BT_A2DP_ENABLE
+#include "a2dp_sink.h"
 #include "dac.h"
 #endif
 #include "hap.h"
@@ -33,10 +36,14 @@
 #include "socket_utils.h"
 #include "tlv8.h"
 
-#include "rtsp_events.h"
+#include "playback_events.h"
 #include "dacp_client.h"
 
 static const char *TAG = "rtsp_handlers";
+
+uint64_t airplay_features(void) {
+  return settings_airplay_v1() ? UINT64_C(0x5C4A00) : UINT64_C(0x1C340405C4A00);
+}
 
 // ============================================================================
 // Codec Registry
@@ -45,7 +52,7 @@ static const char *TAG = "rtsp_handlers";
 
 static void configure_codec(audio_format_t *fmt, const char *name, int64_t sr,
                             int64_t spf) {
-  strcpy(fmt->codec, name);
+  strlcpy(fmt->codec, name, sizeof(fmt->codec));
   fmt->sample_rate = (int)sr;
   fmt->channels = 2;
   fmt->bits_per_sample = 16;
@@ -81,12 +88,16 @@ bool rtsp_codec_configure(int64_t type_id, audio_format_t *fmt,
 
 // Event port task state
 #define EVENT_STACK_SIZE 3072
+
+// Default playout latency for realtime (type 96) streams when SETUP does not
+// carry a usable latencyMin: 11025 samples = 250 ms at 44.1 kHz.  This is the
+// standard AirPlay realtime-stream minimum latency; senders transmit audio
+// ~2 s (88200 samples) ahead of this deadline.
+#define AIRPLAY_RT_LATENCY_DEFAULT_SAMPLES 11025
 static int event_client_socket = -1;
 static int event_listen_socket = -1;
 static TaskHandle_t event_task_handle = NULL;
 static volatile bool event_task_should_stop = false;
-static StaticTask_t s_event_tcb;
-static StackType_t s_event_stack[EVENT_STACK_SIZE / sizeof(StackType_t)];
 
 void rtsp_get_device_id(char *device_id, size_t len) {
   uint8_t mac[6];
@@ -144,6 +155,47 @@ static void ensure_stream_ports(rtsp_conn_t *conn, bool buffered) {
   }
 }
 
+static bool start_ntp_timing_or_fail(int socket, rtsp_conn_t *conn,
+                                     const rtsp_request_t *req) {
+  if (conn->client_timing_port == 0 || conn->client_ip == 0) {
+    return true;
+  }
+
+  esp_err_t err =
+      ntp_clock_start_client(conn->client_ip, conn->client_timing_port);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to start NTP timing client: %s",
+             esp_err_to_name(err));
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+    return false;
+  }
+  return true;
+}
+
+static bool start_audio_receiver_or_fail(int socket, rtsp_conn_t *conn,
+                                         const rtsp_request_t *req,
+                                         int64_t stream_type) {
+#ifdef CONFIG_BT_A2DP_ENABLE
+  // Tear the BT radio down here rather than waiting for the coex task's
+  // PLAYING event: that lands ~600 ms after RECORD, by which time these tasks
+  // have already tried and failed to allocate their stacks.
+  if (!bt_a2dp_sink_is_connected()) {
+    (void)bt_a2dp_sink_suspend();
+  }
+#endif
+  audio_receiver_set_stream_type((audio_stream_type_t)stream_type);
+  esp_err_t err = audio_receiver_start_stream(
+      conn->data_port, conn->control_port, conn->buffered_port);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to start audio receiver: %s", esp_err_to_name(err));
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+    return false;
+  }
+  return true;
+}
+
 // Event port task - handles AirPlay 2 session persistence
 static void event_port_task(void *pvParameters) {
   int listen_socket = (int)(intptr_t)pvParameters;
@@ -194,7 +246,8 @@ static void event_port_task(void *pvParameters) {
       }
       event_client_socket = client;
       ESP_LOGI(TAG, "Event client connected");
-      rtsp_events_emit(RTSP_EVENT_CLIENT_CONNECTED, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_CONNECTED,
+                           NULL);
 
       // Monitor connection for disconnection
       while (event_client_socket >= 0 && !event_task_should_stop) {
@@ -233,15 +286,33 @@ static void event_port_task(void *pvParameters) {
   vTaskDelete(NULL);
 }
 
-void rtsp_start_event_port_task(int listen_socket) {
+static bool event_port_wait_for_task_stopped(int timeout_ticks) {
+  while (event_task_handle != NULL && timeout_ticks-- > 0) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return event_task_handle == NULL;
+}
+
+esp_err_t rtsp_start_event_port_task(int listen_socket) {
   if (event_task_handle != NULL) {
     rtsp_stop_event_port_task();
+    if (!event_port_wait_for_task_stopped(20)) {
+      ESP_LOGE(TAG, "Previous event port task did not stop");
+      return ESP_ERR_INVALID_STATE;
+    }
   }
   event_task_should_stop = false;
   event_listen_socket = -1;
-  event_task_handle = xTaskCreateStatic(
-      event_port_task, "event_port", EVENT_STACK_SIZE / sizeof(StackType_t),
-      (void *)(intptr_t)listen_socket, 5, s_event_stack, &s_event_tcb);
+  event_task_handle = NULL;
+  BaseType_t ret =
+      xTaskCreate(event_port_task, "event_port", EVENT_STACK_SIZE,
+                  (void *)(intptr_t)listen_socket, 5, &event_task_handle);
+  if (ret != pdPASS) {
+    event_task_handle = NULL;
+    ESP_LOGE(TAG, "Failed to create event port task");
+    return ESP_FAIL;
+  }
+  return ESP_OK;
 }
 
 int rtsp_event_port_listen_socket(void) {
@@ -264,13 +335,9 @@ void rtsp_stop_event_port_task(void) {
     shutdown(event_listen_socket, SHUT_RDWR);
   }
 
-  // Wait for task to exit
-  int timeout = 20;
-  while (event_task_handle != NULL && timeout > 0) {
-    vTaskDelay(pdMS_TO_TICKS(50));
-    timeout--;
+  if (!event_port_wait_for_task_stopped(20)) {
+    ESP_LOGW(TAG, "Event port task did not exit within timeout");
   }
-  // No need to free — static allocation
 }
 
 // Forward declarations of handlers
@@ -340,24 +407,54 @@ static const rtsp_method_handler_t method_handlers[] = {
 static const char *parse_raw_header(const uint8_t *raw, size_t raw_len,
                                     const char *name) {
   static char value_buf[64];
-  const char *hdr = strcasestr((const char *)raw, name);
-  if (!hdr || (size_t)(hdr - (const char *)raw) >= raw_len) {
+  if (!raw || !name) {
     return NULL;
   }
-  hdr += strlen(name);
-  // Skip optional whitespace
-  while (*hdr == ' ' || *hdr == '\t') {
-    hdr++;
+
+  const uint8_t *header_end = rtsp_find_header_end(raw, raw_len);
+  if (!header_end) {
+    return NULL;
   }
-  // Copy until CR/LF
-  size_t i = 0;
-  while (i < sizeof(value_buf) - 1 && hdr[i] && hdr[i] != '\r' &&
-         hdr[i] != '\n') {
-    value_buf[i] = hdr[i];
-    i++;
+
+  const char *line = (const char *)raw;
+  const char *end = (const char *)header_end;
+  size_t name_len = strlen(name);
+
+  while (line < end) {
+    const char *line_end = line;
+    while (line_end < end && *line_end != '\r' && *line_end != '\n') {
+      line_end++;
+    }
+
+    if ((size_t)(line_end - line) >= name_len &&
+        strncasecmp(line, name, name_len) == 0) {
+      const char *hdr = line + name_len;
+      // Skip optional whitespace
+      while (hdr < line_end && (*hdr == ' ' || *hdr == '\t')) {
+        hdr++;
+      }
+
+      size_t i = 0;
+      while (i < sizeof(value_buf) - 1 && hdr < line_end) {
+        value_buf[i] = *hdr;
+        hdr++;
+        i++;
+      }
+      value_buf[i] = '\0';
+      return value_buf;
+    }
+
+    line = line_end;
+    while (line < end && (*line == '\r' || *line == '\n')) {
+      line++;
+    }
   }
-  value_buf[i] = '\0';
-  return value_buf;
+
+  return NULL;
+}
+
+static bool request_uses_rtsp(const rtsp_request_t *req) {
+  return req && strncasecmp(req->protocol, "RTSP/", 5) == 0;
 }
 
 int rtsp_dispatch(int socket, rtsp_conn_t *conn, const uint8_t *raw_request,
@@ -367,6 +464,8 @@ int rtsp_dispatch(int socket, rtsp_conn_t *conn, const uint8_t *raw_request,
     ESP_LOGW(TAG, "Failed to parse RTSP request");
     return -1;
   }
+
+  ESP_LOGD(TAG, "<- %s %s", req.method, req.path);
 
   // Extract DACP headers if present (AirPlay 1 only — modern iOS AirPlay 2
   // does not send these; it uses MRP for remote control instead).
@@ -400,8 +499,13 @@ int rtsp_dispatch(int socket, rtsp_conn_t *conn, const uint8_t *raw_request,
   }
 
   ESP_LOGW(TAG, "Unknown method: %s", req.method);
-  rtsp_send_http_response(socket, conn, 501, "Not Implemented", "text/plain",
-                          "Not Implemented", 15);
+  if (request_uses_rtsp(&req)) {
+    rtsp_send_response(socket, conn, 501, "Not Implemented", req.cseq,
+                       "Content-Type: text/plain\r\n", "Not Implemented", 15);
+  } else {
+    rtsp_send_http_response(socket, conn, 501, "Not Implemented", "text/plain",
+                            "Not Implemented", 15);
+  }
   return 0;
 }
 
@@ -412,26 +516,42 @@ int rtsp_dispatch(int socket, rtsp_conn_t *conn, const uint8_t *raw_request,
 static void handle_options(int socket, rtsp_conn_t *conn,
                            const rtsp_request_t *req, const uint8_t *raw,
                            size_t raw_len) {
-  const char *public_methods =
-      "Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, FLUSHBUFFERED, TEARDOWN, "
-      "OPTIONS, POST, GET, SET_PARAMETER, GET_PARAMETER, SETPEERS, "
-      "SETRATEANCHORTIME\r\n";
-
-#ifdef CONFIG_AIRPLAY_FORCE_V1
-  // AirPlay v1: handle Apple-Challenge if present
+  // AirPlay v1: handle Apple-Challenge if present. Triggered by request
+  // shape, so safe unconditionally — iOS in AirPlay 2 mode does not send
+  // this header.
   const char *challenge = parse_raw_header(raw, raw_len, "Apple-Challenge:");
   if (challenge) {
-    // Get our IP and MAC
-    esp_netif_ip_info_t ip_info;
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+    conn->protocol_version = 1;
+  }
+
+  // A classic-only sender inspects this list and gives up straight after
+  // OPTIONS if it sees the AirPlay 2 methods, so answer in the dialect this
+  // connection is speaking rather than the one the receiver advertises.
+  const char *public_methods =
+      (conn->protocol_version == 1 || settings_airplay_v1())
+          ? "Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, "
+            "GET_PARAMETER, SET_PARAMETER\r\n"
+          : "Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, FLUSHBUFFERED, "
+            "TEARDOWN, OPTIONS, POST, GET, SET_PARAMETER, GET_PARAMETER, "
+            "SETPEERS, SETRATEANCHORTIME\r\n";
+
+  if (challenge) {
+    // The sender verifies that the response embeds the address it connected
+    // to, so take it from the socket: hardcoding the WiFi netif yields 0.0.0.0
+    // on an Ethernet-attached board and the sender then walks away silently.
+    struct sockaddr_in local = {0};
+    socklen_t local_len = sizeof(local);
+    if (getsockname(socket, (struct sockaddr *)&local, &local_len) == 0 &&
+        local.sin_addr.s_addr != 0) {
       uint8_t mac[6];
       esp_read_mac(mac, ESP_MAC_WIFI_STA);
 
       char response_b64[512];
-      if (rsa_apple_challenge_response(challenge, ip_info.ip.addr, mac,
+      if (rsa_apple_challenge_response(challenge, local.sin_addr.s_addr, mac,
                                        response_b64,
                                        sizeof(response_b64)) == 0) {
+        ESP_LOGI(TAG, "Apple-Challenge answered for local IP %s",
+                 inet_ntoa(local.sin_addr));
         char headers[768];
         snprintf(headers, sizeof(headers), "%sApple-Response: %s\r\n",
                  public_methods, response_b64);
@@ -442,10 +562,6 @@ static void handle_options(int socket, rtsp_conn_t *conn,
     }
     ESP_LOGW(TAG, "Failed to build Apple-Challenge response");
   }
-#else
-  (void)raw;
-  (void)raw_len;
-#endif
 
   rtsp_send_response(socket, conn, 200, "OK", req->cseq, public_methods, NULL,
                      0);
@@ -460,14 +576,33 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
     // Build info response
     char device_id[18];
     char device_name[65];
-    static char body[4096];
-    plist_t p;
 
     rtsp_get_device_id(device_id, sizeof(device_id));
     settings_get_device_name(device_name, sizeof(device_name));
     const uint8_t *pk = hap_get_public_key();
-    uint64_t features =
-        ((uint64_t)AIRPLAY_FEATURES_HI << 32) | AIRPLAY_FEATURES_LO;
+    uint64_t features = airplay_features();
+
+    int64_t protocol_version = settings_airplay_v1() ? 1 : 2;
+
+    if (request_uses_rtsp(req)) {
+      static uint8_t body[1024];
+      size_t body_len =
+          bplist_build_info_response(body, sizeof(body), device_id, device_name,
+                                     pk, 32, features, protocol_version);
+      if (body_len == 0) {
+        ESP_LOGE(TAG, "Failed to build binary /info response");
+        rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                           NULL, 0);
+        return;
+      }
+      rtsp_send_response(socket, conn, 200, "OK", req->cseq,
+                         "Content-Type: application/x-apple-binary-plist\r\n",
+                         (const char *)body, body_len);
+      return;
+    }
+
+    static char body[4096];
+    plist_t p;
 
     plist_init(&p, body, sizeof(body));
     plist_begin(&p);
@@ -478,11 +613,7 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
     plist_dict_string(&p, "model", "AudioAccessory5,1");
     plist_dict_string(&p, "protovers", "1.1");
     plist_dict_string(&p, "srcvers", "377.40.00");
-#ifdef CONFIG_AIRPLAY_FORCE_V1
-    plist_dict_int(&p, "vv", 1);
-#else
-    plist_dict_int(&p, "vv", 2);
-#endif
+    plist_dict_int(&p, "vv", protocol_version);
     plist_dict_int(&p, "statusFlags", 4);
     plist_dict_data(&p, "pk", pk, 32);
     plist_dict_string(&p, "pi", "00000000-0000-0000-0000-000000000000");
@@ -498,11 +629,12 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
     plist_array_end(&p);
 
     // Audio latencies array
-    // Type 96 (realtime/UDP): PTP sync + internal hardware compensation
-    // means audio exits the speaker at the correct wall-clock time;
-    // reporting additional latency would cause the sender to over-delay video.
-    // Type 103 (buffered/TCP): no timestamp-based scheduling, so the full
-    // jitter-buffer depth + hardware pipeline delay applies.
+    // Both type 96 (realtime/UDP) and type 103 (buffered/TCP) use PTP-based
+    // anchor timing with internal hardware-latency compensation in
+    // compute_early_us().  Report 0 so the sender does NOT also adjust its
+    // anchor — otherwise the hardware pipeline delay is subtracted twice and
+    // the ESP plays ahead of other speakers.  shairport-sync likewise
+    // reports no audioLatencies at all.
     plist_dict_array_begin(&p, "audioLatencies");
     plist_dict_begin(&p);
     plist_dict_int(&p, "type", 96);
@@ -514,9 +646,7 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
     plist_dict_int(&p, "type", 103);
     plist_dict_int(&p, "audioType", 0x64);
     plist_dict_int(&p, "inputLatencyMicros", 0);
-    plist_dict_int(&p, "outputLatencyMicros",
-                   audio_receiver_get_output_latency_us() +
-                       audio_receiver_get_hardware_latency_us());
+    plist_dict_int(&p, "outputLatencyMicros", 0);
     plist_dict_end(&p);
     plist_array_end(&p);
 
@@ -527,8 +657,13 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
                             body, body_len);
   } else {
     ESP_LOGW(TAG, "Unknown GET path: %s", req->path);
-    rtsp_send_http_response(socket, conn, 404, "Not Found", "text/plain",
-                            "Not Found", 9);
+    if (request_uses_rtsp(req)) {
+      rtsp_send_response(socket, conn, 404, "Not Found", req->cseq,
+                         "Content-Type: text/plain\r\n", "Not Found", 9);
+    } else {
+      rtsp_send_http_response(socket, conn, 404, "Not Found", "text/plain",
+                              "Not Found", 9);
+    }
   }
 }
 
@@ -542,6 +677,7 @@ static void handle_post(int socket, rtsp_conn_t *conn,
   size_t body_len = req->body_len;
 
   if (strstr(req->path, "/pair-setup")) {
+    conn->protocol_version = 2;
     // Create session if needed
     if (!conn->hap_session) {
       conn->hap_session = hap_session_create();
@@ -609,6 +745,7 @@ static void handle_post(int socket, rtsp_conn_t *conn,
     free(response);
 
   } else if (strstr(req->path, "/pair-verify")) {
+    conn->protocol_version = 2;
     if (!conn->hap_session) {
       conn->hap_session = hap_session_create();
       if (!conn->hap_session) {
@@ -816,11 +953,13 @@ static void parse_sdp(rtsp_conn_t *conn, const char *sdp, size_t len) {
     format.max_samples_per_frame = 1024;
   }
 
-#ifdef CONFIG_AIRPLAY_FORCE_V1
-  // AirPlay v1: parse RSA-encrypted AES key and IV from SDP
+  // AirPlay v1: parse RSA-encrypted AES key and IV from SDP. Triggered by
+  // SDP shape so safe unconditionally — AirPlay 2 uses HAP-derived keys
+  // and never embeds rsaaeskey in ANNOUNCE.
   const char *rsaaeskey = strcasestr(sdp, "rsaaeskey:");
   const char *aesiv_str = strcasestr(sdp, "aesiv:");
   if (rsaaeskey && aesiv_str) {
+    conn->protocol_version = 1;
     // Extract base64 key (may span multiple lines, concatenate until next
     // field or end of SDP). In practice it's a single long base64 line.
     rsaaeskey += strlen("rsaaeskey:");
@@ -884,7 +1023,6 @@ static void parse_sdp(rtsp_conn_t *conn, const char *sdp, size_t len) {
                aes_key_len, iv_len);
     }
   }
-#endif
 
   // Update connection state
   strlcpy(conn->codec, format.codec, sizeof(conn->codec));
@@ -935,7 +1073,14 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
   ESP_LOGI(TAG, "SETUP: has_streams=%d, stream_count=%zu", request_has_streams,
            stream_count);
 
+  // AirPlay v1 stream SETUP is identified by a Transport header and no bplist
+  // streams array. Classify it before opening AirPlay 2-only resources.
+  bool is_v1_transport_setup =
+      !request_has_streams &&
+      parse_raw_header(raw, raw_len, "Transport:") != NULL;
+
   if (body && body_len > 0 && is_bplist && request_has_streams) {
+    conn->protocol_version = 2;
     for (size_t i = 0; i < stream_count; i++) {
       int64_t stream_type = -1;
       size_t ekey_len = 0, eiv_len = 0, shk_len = 0;
@@ -999,6 +1144,17 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
       bplist_find_data_deep(body, body_len, "shk", shk, sizeof(shk), &shk_len);
     }
 
+    // iOS 26.5 and later leave the key out when an app picks the receiver
+    // itself (Spotify's in-app picker, "AirplayHandoffDevice") for a realtime
+    // stream.  Nothing derived from the pairing decrypts it; a HomePod plays
+    // it, third-party receivers do not (shairport-sync #2238).  Say so, since
+    // the session otherwise looks healthy and simply stays silent.
+    if (request_has_streams && shk_len == 0 && ekey_len == 0) {
+      ESP_LOGW(TAG, "SETUP: stream has no key (shk); its audio cannot be "
+                    "decrypted. Pick this speaker from Control Center instead "
+                    "of the app.");
+    }
+
     audio_encrypt_t audio_encrypt = {0};
     bool encryption_set = false;
 
@@ -1048,22 +1204,30 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
   }
 
   // Create event port if needed
-  if (conn->event_port == 0) {
+  if (!is_v1_transport_setup && conn->event_port == 0) {
     conn->event_socket = rtsp_create_event_socket(&conn->event_port);
     if (conn->event_socket >= 0) {
-      rtsp_start_event_port_task(conn->event_socket);
-      ESP_LOGI(TAG, "SETUP: Created event port %u", conn->event_port);
+      if (rtsp_start_event_port_task(conn->event_socket) == ESP_OK) {
+        ESP_LOGI(TAG, "SETUP: Created event port %u", conn->event_port);
+      } else {
+        close(conn->event_socket);
+        conn->event_socket = -1;
+        conn->event_port = 0;
+        rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                           NULL, 0);
+        return;
+      }
     }
   }
 
   // Handle initial SETUP vs stream SETUP
   if (!request_has_streams) {
-#ifdef CONFIG_AIRPLAY_FORCE_V1
     // AirPlay v1: SETUP has no bplist body — transport info is in the header.
-    // Check for a Transport header to distinguish from an AirPlay 2 initial
-    // SETUP (which has no streams and no Transport header).
-    if (raw && strstr((const char *)raw, "Transport:")) {
+    // Detected by request shape (Transport: header present); AirPlay 2's
+    // initial SETUP has neither streams nor a Transport header.
+    if (is_v1_transport_setup) {
       ESP_LOGI(TAG, "SETUP: AirPlay v1 stream setup");
+      conn->protocol_version = 1;
       int64_t stream_type = 96; // RTP
       conn->stream_type = stream_type;
 
@@ -1073,9 +1237,8 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
       ESP_LOGI(TAG, "Client ports: control=%u timing=%u",
                conn->client_control_port, conn->client_timing_port);
 
-      // Start NTP timing client if client has a timing port
-      if (conn->client_timing_port > 0 && conn->client_ip != 0) {
-        ntp_clock_start_client(conn->client_ip, conn->client_timing_port);
+      if (!start_ntp_timing_or_fail(socket, conn, req)) {
+        return;
       }
 
       ensure_stream_ports(conn, false);
@@ -1102,7 +1265,6 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
       conn->stream_active = true;
       return;
     }
-#endif // CONFIG_AIRPLAY_FORCE_V1
 
     ESP_LOGI(TAG, "SETUP: Initial connection setup (no streams)");
 
@@ -1149,12 +1311,62 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
   uint16_t response_data_port =
       buffered ? conn->buffered_port : conn->data_port;
 
+  if (!start_audio_receiver_or_fail(socket, conn, req, stream_type)) {
+    return;
+  }
+
+  // Playout latency.  For REALTIME streams (type 96) the anchor from
+  // SETRATEANCHORTIME maps an RTP timestamp onto the sender's source
+  // timeline; actual playout is expected latencyMin samples later.  Every
+  // reference receiver applies this, so playing at the anchor directly puts
+  // this device ~250 ms AHEAD of the rest of a multi-room group (issue #54:
+  // an empirical +300 ms offset on a build that subtracted 46 ms of
+  // hardware latency — net +254 ms — gave near-perfect sync; 11025 samples
+  // is 250.0 ms).  Use the sender's latencyMin from the SETUP stream dict
+  // when present and sane, else the AirPlay default of 11025.
+  // Buffered streams (type 103) schedule playout with the anchor directly.
+  // Only applied on the AirPlay 2 (bplist SETUP) path; the AirPlay 1 path
+  // keeps its existing behavior (0) — no field evidence either way there.
+  if (!is_bplist || buffered) {
+    audio_receiver_set_playout_latency_samples(0);
+  } else {
+    int64_t latency_min = 0;
+    const char *latency_src = "default";
+    // latencyMin is a per-stream key inside the SETUP streams[] dict, not a
+    // top-level key — read it the same way as ct/sr/spf above.
+    if (body && body_len > 0) {
+      bplist_kv_info_t kv[16];
+      size_t kv_count = 0;
+      if (bplist_get_stream_kv_info(body, body_len, 0, kv, 16, &kv_count)) {
+        for (size_t k = 0; k < kv_count; k++) {
+          if (kv[k].value_type == BPLIST_VALUE_INT &&
+              strcmp(kv[k].key, "latencyMin") == 0) {
+            latency_min = kv[k].int_value;
+            break;
+          }
+        }
+      }
+    }
+    if (latency_min > 0 && latency_min <= INT64_C(5) * 44100) {
+      latency_src = "SETUP latencyMin";
+    } else {
+      latency_min = AIRPLAY_RT_LATENCY_DEFAULT_SAMPLES;
+    }
+    audio_receiver_set_playout_latency_samples((uint32_t)latency_min);
+    ESP_LOGI(TAG, "Realtime playout latency: %lld samples (%lld ms, %s)",
+             (long long)latency_min, (long long)(latency_min * 1000 / 44100),
+             latency_src);
+  }
+
   if (is_bplist) {
     uint8_t plist_body[256];
     size_t plist_len = bplist_build_stream_setup(
         plist_body, sizeof(plist_body), stream_type, response_data_port,
-        conn->control_port, AP2_AUDIO_BUFFER_SIZE);
+        conn->control_port,
+        stream_type == 103 ? AP2_AUDIO_BUFFER_SIZE
+                           : AP2_REALTIME_AUDIO_BUFFER_SIZE);
     if (plist_len == 0) {
+      audio_receiver_stop();
       rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
                          NULL, 0);
       return;
@@ -1171,9 +1383,9 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
     ESP_LOGI(TAG, "Client ports: control=%u timing=%u",
              conn->client_control_port, conn->client_timing_port);
 
-    // Start NTP timing client if client has a timing port
-    if (conn->client_timing_port > 0 && conn->client_ip != 0) {
-      ntp_clock_start_client(conn->client_ip, conn->client_timing_port);
+    if (!start_ntp_timing_or_fail(socket, conn, req)) {
+      audio_receiver_stop();
+      return;
     }
 
     char transport_response[256];
@@ -1185,11 +1397,6 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
     rtsp_send_response(socket, conn, 200, "OK", req->cseq, transport_response,
                        NULL, 0);
   }
-
-  // Start audio receiver
-  audio_receiver_set_stream_type((audio_stream_type_t)stream_type);
-  audio_receiver_start_stream(conn->data_port, conn->control_port,
-                              conn->buffered_port);
 
   // Enable NACK retransmission if we know the client's control port
   if (conn->client_control_port > 0 && conn->client_ip != 0) {
@@ -1206,6 +1413,10 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
   audio_receiver_set_playing(true);
   conn->stream_paused = false;
   conn->stream_active = true;
+  // RECORD emits PLAYING on the initial connection only; a resume after a
+  // stream TEARDOWN sends just a new SETUP, so emit it here too or the DAC
+  // stays in the standby it entered on pause and the stream plays silent.
+  playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_PLAYING, NULL);
 }
 
 static void handle_record(int socket, rtsp_conn_t *conn,
@@ -1231,8 +1442,9 @@ static void handle_record(int socket, rtsp_conn_t *conn,
     audio_receiver_set_playing(true);
   } else {
     // Fresh start or post-teardown reconnect: full stream restart.
-    audio_receiver_start_stream(conn->data_port, conn->control_port,
-                                conn->buffered_port);
+    if (!start_audio_receiver_or_fail(socket, conn, req, conn->stream_type)) {
+      return;
+    }
     if (conn->client_control_port > 0 && conn->client_ip != 0) {
       audio_receiver_set_client_control(conn->client_ip,
                                         conn->client_control_port);
@@ -1240,7 +1452,7 @@ static void handle_record(int socket, rtsp_conn_t *conn,
     audio_receiver_set_playing(true);
   }
   conn->stream_paused = false;
-  rtsp_events_emit(RTSP_EVENT_PLAYING, NULL);
+  playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_PLAYING, NULL);
 
   // AirPlay 1 RECORD is always type 96 (realtime/UDP) with NTP sync.
   // Internal timing already compensates for hardware latency, so report 0.
@@ -1280,9 +1492,15 @@ static void format_time_mmss(uint32_t seconds, char *out, size_t out_size) {
  *   asgn = genre
  *   asai = album id (64-bit)
  */
+#define DMAP_MAX_NESTING 8
+
 static void parse_dmap_metadata(const uint8_t *data, size_t len,
-                                rtsp_metadata_t *meta) {
+                                playback_metadata_t *meta, int depth) {
   size_t pos = 0;
+
+  if (depth > DMAP_MAX_NESTING) {
+    return;
+  }
 
   while (pos + 8 <= len) {
     // Read 4-byte tag
@@ -1296,7 +1514,9 @@ static void parse_dmap_metadata(const uint8_t *data, size_t len,
                         ((uint32_t)data[pos + 2] << 8) | data[pos + 3];
     pos += 4;
 
-    if (pos + item_len > len) {
+    // Subtraction, not pos + item_len: that addition wraps on 32-bit size_t
+    // for a hostile length and would let a malformed frame read out of bounds.
+    if (item_len > len - pos) {
       break; // Malformed
     }
 
@@ -1332,7 +1552,7 @@ static void parse_dmap_metadata(const uint8_t *data, size_t len,
     } else if (strcmp(tag, "mlit") == 0 || strcmp(tag, "cmst") == 0 ||
                strcmp(tag, "mdst") == 0) {
       // Container tags - recurse into them
-      parse_dmap_metadata(data + pos, item_len, meta);
+      parse_dmap_metadata(data + pos, item_len, meta, depth + 1);
     }
 
     pos += item_len;
@@ -1345,7 +1565,7 @@ static void parse_dmap_metadata(const uint8_t *data, size_t len,
  * Sample rate is typically 44100
  */
 static void parse_progress(const char *progress_str, uint32_t sample_rate,
-                           rtsp_metadata_t *meta) {
+                           playback_metadata_t *meta) {
   uint64_t start = 0, current = 0, end = 0;
 
   // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion)
@@ -1373,7 +1593,7 @@ static void handle_set_parameter(int socket, rtsp_conn_t *conn,
                                  size_t raw_len) {
   const uint8_t *body = req->body;
   size_t body_len = req->body_len;
-  rtsp_event_data_t event_data;
+  playback_event_data_t event_data;
   memset(&event_data, 0, sizeof(event_data));
   bool has_metadata = false;
 
@@ -1407,6 +1627,7 @@ static void handle_set_parameter(int socket, rtsp_conn_t *conn,
         const char *vol = strstr((const char *)body, "volume:");
         if (vol) {
           float volume = strtof(vol + 7, NULL);
+          ESP_LOGI(TAG, "SET_PARAMETER: volume=%.2f dB", volume);
           rtsp_conn_set_volume(conn, volume);
         }
       }
@@ -1425,16 +1646,23 @@ static void handle_set_parameter(int socket, rtsp_conn_t *conn,
     // DMAP-tagged metadata (AirPlay 1)
     if (body && body_len > 0) {
       ESP_LOGI(TAG, "Received DMAP metadata (%zu bytes)", body_len);
-      parse_dmap_metadata(body, body_len, &event_data.metadata);
+      parse_dmap_metadata(body, body_len, &event_data.metadata, 0);
       has_metadata = true;
     }
   } else if (strstr(req->content_type, "image/jpeg") ||
              strstr(req->content_type, "image/png")) {
+#ifdef CONFIG_ENABLE_AIRPLAY_ARTWORK
     // Artwork - log and flag in metadata
     ESP_LOGI(TAG, "Received artwork: %s (%zu bytes)", req->content_type,
              body_len);
     event_data.metadata.has_artwork = true;
     has_metadata = true;
+#else
+    // Artwork reception disabled — ignore it.  The md txt record already asks
+    // senders not to transmit cover art, but some send it regardless.
+    ESP_LOGD(TAG, "Ignoring artwork (%s, %zu bytes): disabled in config",
+             req->content_type, body_len);
+#endif
   } else if (strstr(req->content_type, "application/x-apple-binary-plist")) {
     if (body && body_len >= 8 && memcmp(body, "bplist00", 8) == 0) {
       int64_t value;
@@ -1486,7 +1714,8 @@ static void handle_set_parameter(int socket, rtsp_conn_t *conn,
   }
 
   if (has_metadata) {
-    rtsp_events_emit(RTSP_EVENT_METADATA, &event_data);
+    playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_METADATA,
+                         &event_data);
   }
 
   rtsp_send_ok(socket, conn, req->cseq);
@@ -1531,15 +1760,49 @@ static void handle_pause(int socket, rtsp_conn_t *conn,
   rtsp_send_ok(socket, conn, req->cseq);
 }
 
+// The flush point from a FLUSH's "RTP-Info: seq=...;rtptime=..." header.
+static bool parse_flush_rtptime(const uint8_t *raw, size_t raw_len,
+                                uint32_t *rtptime) {
+  static const char key[] = "rtptime=";
+  const size_t key_len = sizeof(key) - 1;
+  if (!raw) {
+    return false;
+  }
+  const uint8_t *end = rtsp_find_header_end(raw, raw_len);
+  size_t len = end ? (size_t)(end - raw) : raw_len;
+  for (size_t i = 0; i + key_len < len; i++) {
+    if (strncasecmp((const char *)raw + i, key, key_len) != 0) {
+      continue;
+    }
+    uint64_t value = 0;
+    size_t j = i + key_len;
+    if (j >= len || raw[j] < '0' || raw[j] > '9') {
+      return false;
+    }
+    for (; j < len && raw[j] >= '0' && raw[j] <= '9'; j++) {
+      value = value * 10 + (uint64_t)(raw[j] - '0');
+      if (value > UINT32_MAX) {
+        return false;
+      }
+    }
+    *rtptime = (uint32_t)value;
+    return true;
+  }
+  return false;
+}
+
 static void handle_flush(int socket, rtsp_conn_t *conn,
                          const rtsp_request_t *req, const uint8_t *raw,
                          size_t raw_len) {
-  (void)raw;
-  (void)raw_len;
-
-  // Plain AirPlay 1 FLUSH — always immediate.
-  ESP_LOGI(TAG, "FLUSH received");
-  audio_receiver_seek_flush();
+  // Plain FLUSH: AirPlay 1, and AirPlay 2 realtime (macOS).  Always immediate.
+  uint32_t until_rtp = 0;
+  bool until_valid = parse_flush_rtptime(raw, raw_len, &until_rtp);
+  if (until_valid) {
+    ESP_LOGI(TAG, "FLUSH received (rtptime=%" PRIu32 ")", until_rtp);
+  } else {
+    ESP_LOGI(TAG, "FLUSH received");
+  }
+  audio_receiver_realtime_flush(until_valid, until_rtp);
   audio_output_flush();
   rtsp_send_ok(socket, conn, req->cseq);
 }
@@ -1561,7 +1824,7 @@ static void handle_flushbuffered(int socket, rtsp_conn_t *conn,
   // If flushFromSeq is present → deferred flush: keep playing existing buffered
   //   content until flushUntilTS is reached, then discard and start fresh.
   //   The phone simultaneously starts streaming the new track, which fills the
-  //   buffer beyond flushUntilTS; audio_timing_read detects the boundary and
+  //   buffer beyond flushUntilTS; the decode task detects the boundary and
   //   triggers the bulk-flush at the right moment.
   bool has_deferred = false;
   if (body && body_len >= 8 && memcmp(body, "bplist00", 8) == 0) {
@@ -1620,22 +1883,44 @@ static void handle_teardown(int socket, rtsp_conn_t *conn,
   // TEARDOWN without streams = full session teardown (disconnect)
   ESP_LOGI(TAG, "TEARDOWN: has_streams=%d stream_count=%zu", has_streams,
            stream_count);
+  // Stream-level teardown is a pause: freeze playout immediately so audio
+  // silences on ALL boards. playing=false makes the output emit silence at
+  // once (software mute, for software-volume/DAC-less boards); the synchronous
+  // PAUSED event mutes the hardware DAC.  Both run ahead of the slower
+  // receiver/decoder teardown below (audio_receiver_stop can block ~1 s
+  // waiting for the listener task to exit).
+  if (has_streams) {
+    audio_receiver_set_playing(false);
+    settings_persist_volume();
+    playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_PAUSED, NULL);
+  }
   audio_receiver_stop();
   audio_output_flush();
+  // Drop PTP lock + offset history if they went stale.  AirPlay group
+  // rejoins reuse the same PTP master clock_id, and samples missed while we
+  // were detached must not be reused.  But a phone moving to its next track
+  // tears down and sets up again within half a second while its SYNCs keep
+  // arriving; clearing then cost a ~0.75 s re-lock that the start skipped.
+  ptp_clock_end_session();
   conn->stream_active = false;
   conn->stream_paused =
       has_streams; // Keep session ready if only streams torn down
 
   if (!has_streams) {
-    // Full teardown — server cleanup will emit RTSP_EVENT_DISCONNECTED
+    // Full teardown — server cleanup will emit PLAYBACK_EVENT_DISCONNECTED
     // when the TCP connection closes.
-#ifndef CONFIG_AIRPLAY_FORCE_V1
-    // In v1 mode, keep DACP session alive so the grace period can
-    // probe mDNS to differentiate pause from real disconnect.
-    dacp_clear_session();
-#endif
-    conn->dacp_id[0] = '\0';
-    conn->active_remote[0] = '\0';
+    // Release the audio path now rather than behind the grace period below:
+    // the session is over, so anything else waiting for the speaker can have
+    // it. A stream-level teardown is a pause and deliberately keeps the claim.
+    audio_receiver_end_session();
+    // For v1 sessions, keep the DACP session alive across teardown so the
+    // grace period can probe mDNS to differentiate pause from real
+    // disconnect. v2 sessions clear immediately.
+    if (conn->protocol_version != 1) {
+      dacp_clear_session();
+      conn->dacp_id[0] = '\0';
+      conn->active_remote[0] = '\0';
+    }
     ntp_clock_stop();
     conn->timing_port = 0;
   }
@@ -1696,16 +1981,18 @@ static void handle_setrateanchortime(int socket, rtsp_conn_t *conn,
 
   if (rate == 0.0) {
     ESP_LOGI(TAG, "SETRATEANCHORTIME: rate=0 -> PAUSING");
+    // Mute the DAC first via the synchronous event so audio stops now.
+    playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_PAUSED, NULL);
     conn->stream_paused = true;
     audio_receiver_pause();
     audio_output_flush();
-    rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
+    settings_persist_volume();
   } else {
     ESP_LOGI(TAG, "SETRATEANCHORTIME: rate=%.1f -> RESUMING (was_paused=%d)",
              rate, conn->stream_paused);
     conn->stream_paused = false;
     audio_receiver_set_playing(true);
-    rtsp_events_emit(RTSP_EVENT_PLAYING, NULL);
+    playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_PLAYING, NULL);
   }
 
   rtsp_send_ok(socket, conn, req->cseq);

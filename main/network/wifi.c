@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <ctype.h>
 #include <string.h>
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
@@ -23,6 +27,8 @@ static EventGroupHandle_t s_wifi_event_group;
 
 // Re-enable AP after this many consecutive failures
 #define AP_REENABLE_THRESHOLD 5
+// lwIP DHCP hostnames are limited to 31 characters plus the trailing NUL.
+#define DHCP_HOSTNAME_MAX_LEN 31
 
 static int s_retry_num = 0;
 static esp_netif_t *s_sta_netif = NULL;
@@ -37,6 +43,21 @@ static wifi_config_t s_ap_config;
 
 static void wifi_select_best_ap(const char *ssid);
 static void scan_and_connect_task(void *arg);
+
+void wifi_set_hostname(const char *device_name) {
+  if (!s_sta_netif || !device_name) {
+    return;
+  }
+  char hostname[DHCP_HOSTNAME_MAX_LEN + 1];
+  settings_device_name_to_hostname(device_name, hostname, sizeof(hostname));
+  esp_err_t err = esp_netif_set_hostname(s_sta_netif, hostname);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to set hostname '%s': %s", hostname,
+             esp_err_to_name(err));
+  } else {
+    ESP_LOGI(TAG, "Hostname set to: %s", hostname);
+  }
+}
 
 static void retry_timer_callback(void *arg) {
   if (!s_sta_connected) {
@@ -127,8 +148,11 @@ static void event_handler(void *arg, esp_event_base_t event_base,
 static void scan_and_connect_task(void *arg) {
   wifi_config_t cfg;
   if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK &&
-      strlen((char *)cfg.sta.ssid) > 0) {
-    wifi_select_best_ap((char *)cfg.sta.ssid);
+      cfg.sta.ssid[0] != '\0') {
+    // A 32-character name fills the field and has no terminator there.
+    char ssid[sizeof(cfg.sta.ssid) + 1] = {0};
+    memcpy(ssid, cfg.sta.ssid, sizeof(cfg.sta.ssid));
+    wifi_select_best_ap(ssid);
   }
   esp_wifi_connect();
   vTaskDelete(NULL);
@@ -175,6 +199,36 @@ static void wifi_select_best_ap(const char *ssid) {
       best_idx = i;
     }
   }
+
+#if CONFIG_WIFI_PREFER_5GHZ
+  // Prefer the 5 GHz band when the same SSID is present on both bands.
+  // 5 GHz APs use channels above 14; 2.4 GHz uses channels 1-14. Pick the
+  // strongest AP in each band, then favour 5 GHz unless it is too weak and a
+  // 2.4 GHz AP is available (in which case 2.4 GHz is the more reliable link).
+  int best_5g = -1;
+  int best_24 = -1;
+  for (int i = 0; i < ap_count; i++) {
+    if (ap_list[i].primary > 14) {
+      if (best_5g < 0 || ap_list[i].rssi > ap_list[best_5g].rssi) {
+        best_5g = i;
+      }
+    } else {
+      if (best_24 < 0 || ap_list[i].rssi > ap_list[best_24].rssi) {
+        best_24 = i;
+      }
+    }
+  }
+  if (best_5g >= 0 && (best_24 < 0 || ap_list[best_5g].rssi >=
+                                          CONFIG_WIFI_PREFER_5GHZ_MIN_RSSI)) {
+    best_idx = best_5g;
+    ESP_LOGI(TAG, "Preferring 5 GHz AP (rssi=%d, ch=%d)", ap_list[best_5g].rssi,
+             ap_list[best_5g].primary);
+  } else if (best_5g >= 0) {
+    ESP_LOGI(TAG, "5 GHz AP too weak (rssi=%d < %d), falling back to 2.4 GHz",
+             ap_list[best_5g].rssi, CONFIG_WIFI_PREFER_5GHZ_MIN_RSSI);
+    best_idx = best_24;
+  }
+#endif
 
   ESP_LOGI(TAG, "Found %d APs for SSID '%s', best: " MACSTR " (rssi=%d, ch=%d)",
            ap_count, ssid, MAC2STR(ap_list[best_idx].bssid),
@@ -242,6 +296,9 @@ void wifi_init_apsta(const char *ap_ssid, const char *ap_password) {
 
   if (!s_sta_netif) {
     s_sta_netif = esp_netif_create_default_wifi_sta();
+    char dev_name[65];
+    settings_get_device_name(dev_name, sizeof(dev_name));
+    wifi_set_hostname(dev_name);
   }
   if (!s_ap_netif) {
     s_ap_netif = esp_netif_create_default_wifi_ap();
@@ -259,9 +316,12 @@ void wifi_init_apsta(const char *ap_ssid, const char *ap_password) {
   }
 
   wifi_config_t sta_config = {0};
-  strlcpy((char *)sta_config.sta.ssid, ssid, sizeof(sta_config.sta.ssid));
-  strlcpy((char *)sta_config.sta.password, password,
-          sizeof(sta_config.sta.password));
+  // The driver takes a full field as it is, with no terminator: a
+  // 32-character name and a 64-character key are both valid, and a copy that
+  // kept room for a terminator cut the last character off each.
+  memcpy(sta_config.sta.ssid, ssid, strnlen(ssid, sizeof(sta_config.sta.ssid)));
+  memcpy(sta_config.sta.password, password,
+         strnlen(password, sizeof(sta_config.sta.password)));
   sta_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 
   // Configure AP and save for later re-enable
@@ -276,11 +336,30 @@ void wifi_init_apsta(const char *ap_ssid, const char *ap_password) {
   s_ap_config.ap.channel = 1;
   s_ap_config.ap.max_connection = 4;
 
-  if (strlen(default_password) == 0) {
+  // WPA2 takes an 8-63 character passphrase or a 64-digit hex key; anything
+  // else makes esp_wifi_set_config() fail with ESP_ERR_WIFI_PASSWORD. The AP
+  // is the setup and recovery path, so a bad configured password must not
+  // abort boot: fall back to an open AP and say why.
+  size_t pw_len = strlen(default_password);
+  bool pw_valid = pw_len >= 8 && pw_len <= 64;
+  if (pw_len == 64) {
+    for (size_t i = 0; i < pw_len && pw_valid; i++) {
+      pw_valid = isxdigit((unsigned char)default_password[i]) != 0;
+    }
+  }
+  if (pw_len > 0 && !pw_valid) {
+    ESP_LOGE(TAG,
+             "AP password must be 8-63 characters or 64 hex digits (got %u "
+             "characters); starting an open AP instead",
+             (unsigned)pw_len);
+  }
+
+  if (!pw_valid) {
     s_ap_config.ap.authmode = WIFI_AUTH_OPEN;
   } else {
-    strncpy((char *)s_ap_config.ap.password, default_password,
-            sizeof(s_ap_config.ap.password) - 1);
+    // Like the STA key above, the field is taken without a terminator, so a
+    // 64-digit hex key needs all 64 bytes.
+    memcpy(s_ap_config.ap.password, default_password, pw_len);
     s_ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
   }
 

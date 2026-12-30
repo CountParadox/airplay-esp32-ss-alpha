@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
 #include <stddef.h>
@@ -15,6 +18,7 @@
 typedef struct {
   char method[32];
   char path[256];
+  char protocol[16];
   int cseq;
   char content_type[64];
   size_t content_length;

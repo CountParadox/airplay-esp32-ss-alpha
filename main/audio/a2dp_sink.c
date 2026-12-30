@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /**
  * Bluetooth A2DP Sink implementation for ESP32.
  *
@@ -10,8 +13,8 @@
  * Integration with AirPlay:
  *   - On BT connect:    notify main → stop AirPlay services
  *   - On BT disconnect: notify main → restart AirPlay services
- *   - LED/display updates via rtsp_events (reuses the same event types)
- *   - AVRCP metadata → RTSP_EVENT_METADATA for display
+ *   - LED/display updates via playback_events (reuses the same event types)
+ *   - AVRCP metadata → PLAYBACK_EVENT_METADATA for display
  */
 
 #include "a2dp_sink.h"
@@ -19,8 +22,7 @@
 
 #include "audio_output.h"
 #include "dac.h"
-#include "led.h"
-#include "rtsp_events.h"
+#include "playback_events.h"
 #include "settings.h"
 
 #include "esp_a2dp_api.h"
@@ -29,6 +31,7 @@
 #include "esp_bt_device.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "freertos/FreeRTOS.h"
@@ -38,6 +41,9 @@
 #include "freertos/task.h"
 
 #include <inttypes.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "bt_a2dp";
@@ -98,7 +104,16 @@ static volatile bool s_audio_started = false;
 static volatile bool s_avrc_playing = false; /* AVRCP play state (instant) */
 static volatile bool s_i2s_task_running = false;
 static bool s_bt_discoverable = true;
+// Radio suspended (controller+bluedroid disabled) to free WiFi airtime while
+// AirPlay is streaming.  Reversible without a reboot: memory is retained.
+static bool s_bt_suspended = false;
+// Advertised BT device name, saved so it can be re-applied after a resume.
+static char s_device_name[64] = {0};
 static uint8_t s_avrc_volume = 64; /* 0-127, AVRCP absolute volume */
+// The same volume as a software gain, for DACs that cannot attenuate
+// themselves (audio_output_write_pcm ignores it on those that can). Set on
+// the BT app task, read by the I2S writer.
+static _Atomic int32_t s_volume_q15 = 32768;
 static volatile bool s_vol_ntf_pending =
     false; /* phone registered for volume change */
 
@@ -165,18 +180,22 @@ static void bt_i2s_writer_task(void *arg) {
   // Wait for ringbuffer to reach prefetch level
   xSemaphoreTake(s_i2s_sem, portMAX_DELAY);
 
-  int16_t silence[256] = {0};
+  static const int16_t silence[256] = {0};
 
   while (s_i2s_task_running) {
     size_t item_size = 0;
     void *data =
         xRingbufferReceiveUpTo(s_ringbuf, &item_size, pdMS_TO_TICKS(20), 512);
+    // Through the same processing as AirPlay: channel mode, software EQ and
+    // software volume.
+    int32_t volume_q15 = atomic_load(&s_volume_q15);
     if (data != NULL && item_size > 0) {
-      audio_output_write(data, item_size, portMAX_DELAY);
+      audio_output_write_pcm(data, item_size, volume_q15, portMAX_DELAY);
       vRingbufferReturnItem(s_ringbuf, data);
     } else {
       // Buffer underrun — write silence to keep I2S fed
-      audio_output_write(silence, sizeof(silence), pdMS_TO_TICKS(10));
+      audio_output_write_pcm(silence, sizeof(silence), volume_q15,
+                             pdMS_TO_TICKS(10));
     }
   }
 
@@ -250,9 +269,6 @@ static void bt_a2dp_data_cb(const uint8_t *data, uint32_t len) {
     return;
   }
 
-  // Feed LED VU meter from the decoded PCM
-  led_audio_feed((const int16_t *)data, len / 4);
-
   size_t free_size = xRingbufferGetCurFreeSize(rb);
 
   switch (s_ringbuf_mode) {
@@ -308,7 +324,8 @@ static void bt_a2dp_evt_handler(uint16_t event, void *param) {
       i2s_task_start();
 
       // LED/display: show connected state
-      rtsp_events_emit(RTSP_EVENT_CLIENT_CONNECTED, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_CONNECTED,
+                           NULL);
 
       // Don't accept more connections while connected
       esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
@@ -325,7 +342,8 @@ static void bt_a2dp_evt_handler(uint16_t event, void *param) {
       i2s_task_stop();
 
       // LED/display: show disconnected state
-      rtsp_events_emit(RTSP_EVENT_DISCONNECTED, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH,
+                           PLAYBACK_EVENT_DISCONNECTED, NULL);
 
       // Notify main app to re-enable AirPlay (restarts playback + RTSP)
       if (s_state_cb) {
@@ -345,11 +363,13 @@ static void bt_a2dp_evt_handler(uint16_t event, void *param) {
     if (state == ESP_A2D_AUDIO_STATE_STARTED) {
       ESP_LOGI(TAG, "Audio stream started");
       s_audio_started = true;
-      rtsp_events_emit(RTSP_EVENT_PLAYING, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PLAYING,
+                           NULL);
     } else {
       ESP_LOGI(TAG, "Audio stream stopped/suspended");
       s_audio_started = false;
-      rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PAUSED,
+                           NULL);
     }
     break;
   }
@@ -398,7 +418,7 @@ static void bt_a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
 
 static void bt_avrc_ct_evt_handler(uint16_t event, void *param) {
   esp_avrc_ct_cb_param_t *rc = (esp_avrc_ct_cb_param_t *)param;
-  static rtsp_event_data_t meta_data;
+  static playback_event_data_t meta_data;
 
   switch (event) {
   case ESP_AVRC_CT_CONNECTION_STATE_EVT:
@@ -466,7 +486,8 @@ static void bt_avrc_ct_evt_handler(uint16_t event, void *param) {
       ESP_LOGI(TAG, "Metadata attr %d: %s", attr_id, dst);
 
       // Emit metadata event after each attribute update
-      rtsp_events_emit(RTSP_EVENT_METADATA, &meta_data);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_METADATA,
+                           &meta_data);
     }
     free(text);
     break;
@@ -488,16 +509,19 @@ static void bt_avrc_ct_evt_handler(uint16_t event, void *param) {
     if (position_ms != 0xFFFFFFFF) {
       meta_data.metadata.position_secs = position_ms / 1000;
     }
-    rtsp_events_emit(RTSP_EVENT_METADATA, &meta_data);
+    playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_METADATA,
+                         &meta_data);
 
     // Emit play state from AVRCP (faster than A2D audio state)
     if (status == ESP_AVRC_PLAYBACK_PLAYING) {
       s_avrc_playing = true;
-      rtsp_events_emit(RTSP_EVENT_PLAYING, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PLAYING,
+                           NULL);
     } else if (status == ESP_AVRC_PLAYBACK_PAUSED ||
                status == ESP_AVRC_PLAYBACK_STOPPED) {
       s_avrc_playing = false;
-      rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
+      playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PAUSED,
+                           NULL);
     }
     break;
   }
@@ -525,11 +549,13 @@ static void bt_avrc_ct_evt_handler(uint16_t event, void *param) {
 
       if (status == ESP_AVRC_PLAYBACK_PLAYING) {
         s_avrc_playing = true;
-        rtsp_events_emit(RTSP_EVENT_PLAYING, NULL);
+        playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PLAYING,
+                             NULL);
       } else if (status == ESP_AVRC_PLAYBACK_PAUSED ||
                  status == ESP_AVRC_PLAYBACK_STOPPED) {
         s_avrc_playing = false;
-        rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
+        playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_PAUSED,
+                             NULL);
       }
       // Re-register
       esp_avrc_ct_send_register_notification_cmd(
@@ -540,7 +566,8 @@ static void bt_avrc_ct_evt_handler(uint16_t event, void *param) {
 
       if (pos_ms != 0xFFFFFFFF) {
         meta_data.metadata.position_secs = pos_ms / 1000;
-        rtsp_events_emit(RTSP_EVENT_METADATA, &meta_data);
+        playback_events_emit(PLAYBACK_SOURCE_BLUETOOTH, PLAYBACK_EVENT_METADATA,
+                             &meta_data);
       }
       // Re-register
       esp_avrc_ct_send_register_notification_cmd(
@@ -558,26 +585,51 @@ static void bt_avrc_ct_cb(esp_avrc_ct_cb_event_t event,
   esp_avrc_ct_cb_param_t local = *param;
 
   // Deep-copy attr_text for metadata responses — the BT stack frees the
-  // original buffer after this callback returns, so the shallow copy done
-  // by bt_app_work_dispatch would leave a dangling pointer.
-  if (event == ESP_AVRC_CT_METADATA_RSP_EVT && param->meta_rsp.attr_text &&
-      param->meta_rsp.attr_length > 0) {
-    uint8_t *copy = malloc((size_t)param->meta_rsp.attr_length + 1);
-    if (copy) {
-      memcpy(copy, param->meta_rsp.attr_text,
-             (size_t)param->meta_rsp.attr_length);
-      copy[param->meta_rsp.attr_length] = '\0';
-      local.meta_rsp.attr_text = copy;
+  // original buffer when this callback returns, so the shallow copy made
+  // by bt_app_work_dispatch would leave a dangling pointer that the
+  // handler later free()s, corrupting the heap.
+  //
+  // Always overwrite local.meta_rsp.attr_text so the stack-owned pointer
+  // never escapes this function: on success it points at our malloc'd
+  // copy, on failure (zero-length, malloc returns NULL, or any non-
+  // metadata event that happens to alias the union) it is NULL.  The
+  // handler does free(text) unconditionally, and free(NULL) is a no-op.
+  if (event == ESP_AVRC_CT_METADATA_RSP_EVT) {
+    uint8_t *copy = NULL;
+    if (param->meta_rsp.attr_text && param->meta_rsp.attr_length > 0) {
+      copy = malloc((size_t)param->meta_rsp.attr_length + 1);
+      if (copy) {
+        memcpy(copy, param->meta_rsp.attr_text,
+               (size_t)param->meta_rsp.attr_length);
+        copy[param->meta_rsp.attr_length] = '\0';
+      }
     }
+    local.meta_rsp.attr_text = copy;
   }
 
-  bt_app_work_dispatch(bt_avrc_ct_evt_handler, (uint16_t)event, &local,
-                       sizeof(esp_avrc_ct_cb_param_t));
+  // Not dispatched: the copy is still ours.
+  if (!bt_app_work_dispatch(bt_avrc_ct_evt_handler, (uint16_t)event, &local,
+                            sizeof(esp_avrc_ct_cb_param_t)) &&
+      event == ESP_AVRC_CT_METADATA_RSP_EVT) {
+    free(local.meta_rsp.attr_text);
+  }
 }
 
 /* ========================================================================== */
 /* AVRCP Target — handle volume commands from source device                   */
 /* ========================================================================== */
+
+// Apply an AVRCP volume (0-127, mapped to -30..0 dB) to the DAC and to the
+// software gain, and return it in dB. As on USB, the bottom of the phone's
+// slider is silence in software rather than just -30 dB.
+static float bt_apply_volume(uint8_t volume) {
+  float volume_db = ((float)volume / 127.0f) * 30.0f - 30.0f;
+  dac_set_volume(volume_db);
+  atomic_store(
+      &s_volume_q15,
+      volume == 0 ? 0 : (int32_t)(32768.0f * powf(10.0f, volume_db / 20.0f)));
+  return volume_db;
+}
 
 static void bt_avrc_tg_evt_handler(uint16_t event, void *param) {
   esp_avrc_tg_cb_param_t *tg = (esp_avrc_tg_cb_param_t *)param;
@@ -593,11 +645,9 @@ static void bt_avrc_tg_evt_handler(uint16_t event, void *param) {
     s_avrc_volume = volume;
     ESP_LOGD(TAG, "Set absolute volume: %d/127", volume);
 
-    // Map 0-127 → -30..0 dB and apply to DAC
     // dac_set_volume does I2C — safe here because bt_app_task dispatches
     // sequentially, but keep it lightweight
-    float volume_db = ((float)volume / 127.0f) * 30.0f - 30.0f;
-    dac_set_volume(volume_db);
+    bt_apply_volume(volume);
     break;
   }
 
@@ -669,17 +719,18 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event,
 /* Stack-up handler — called when Bluedroid is (re-)enabled                   */
 /* ========================================================================== */
 
-static void bt_stack_evt_handler(uint16_t event, void *param) {
-  (void)param;
-
-  if (event != BT_APP_EVT_STACK_UP) {
-    return;
-  }
-
-  ESP_LOGI(TAG, "BT stack up, initializing profiles");
-
+// Register the GAP/AVRC/A2DP profiles.  Shared by the initial stack-up path
+// and bt_a2dp_sink_resume(), so a suspend/resume cycle re-registers the L2CAP
+// PSMs cleanly instead of relying on them surviving esp_bluedroid_disable().
+static void bt_register_profiles(void) {
   // GAP
   esp_bt_gap_register_callback(bt_gap_cb);
+
+  // (Re-)apply the advertised device name.  Required after a resume because
+  // the name does not survive esp_bluedroid_disable().
+  if (s_device_name[0] != '\0') {
+    esp_bt_gap_set_device_name(s_device_name);
+  }
 
 #ifdef CONFIG_BT_SSP_ENABLED
   // Secure Simple Pairing — numeric comparison for BT 2.1+ devices
@@ -696,6 +747,8 @@ static void bt_stack_evt_handler(uint16_t event, void *param) {
   if (pin_len > ESP_BT_PIN_CODE_LEN) {
     pin_len = ESP_BT_PIN_CODE_LEN;
   }
+  // Length-delimited, not a C string.
+  // NOLINTNEXTLINE(bugprone-not-null-terminated-result)
   memcpy(pin_code, pin_str, pin_len);
   esp_bt_gap_set_pin(pin_type, pin_len, pin_code);
   ESP_LOGI(TAG, "BT PIN set (%d digits)", pin_len);
@@ -715,6 +768,52 @@ static void bt_stack_evt_handler(uint16_t event, void *param) {
   esp_a2d_register_callback(bt_a2dp_cb);
   esp_a2d_sink_register_data_callback(bt_a2dp_data_cb);
   esp_a2d_sink_init();
+}
+
+// Deregister the profiles before suspending so their L2CAP PSMs (0x0019 AVDTP,
+// 0x0017 AVCTP) are torn down cleanly rather than during bluedroid disable.
+// Order matters: Bluedroid requires AVRC (TG then CT) to be deinited *before*
+// A2DP, otherwise it logs "AVRC should deinit in advance of A2DP".
+static void bt_deinit_profiles(void) {
+  esp_avrc_tg_deinit();
+  esp_avrc_ct_deinit();
+  esp_a2d_sink_deinit();
+}
+
+// Apply the saved connectable/discoverable preference.  Assumes bluedroid is
+// enabled and the profiles are registered.
+static void bt_apply_scan_mode(void) {
+  if (s_bt_discoverable) {
+    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+  } else {
+    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+  }
+}
+
+// Push the saved BT volume to the DAC (falls back to 64 / -15 dB if none
+// stored).  Applied on stack-up and on resume, so the first A2DP playback
+// after a suspend/resume cycle starts at the correct level instead of whatever
+// AirPlay last set, without waiting for an AVRCP volume update.
+static void bt_restore_saved_volume(void) {
+  uint8_t saved_vol;
+  if (settings_get_bt_volume(&saved_vol) == ESP_OK) {
+    s_avrc_volume = saved_vol;
+  }
+  float volume_db = bt_apply_volume(s_avrc_volume);
+  ESP_LOGI(TAG, "BT volume restored: %d/127 (%.1f dB)", s_avrc_volume,
+           volume_db);
+}
+
+static void bt_stack_evt_handler(uint16_t event, void *param) {
+  (void)param;
+
+  if (event != BT_APP_EVT_STACK_UP) {
+    return;
+  }
+
+  ESP_LOGI(TAG, "BT stack up, initializing profiles");
+
+  bt_register_profiles();
 
   // Apply saved discoverable state
   if (s_bt_discoverable) {
@@ -724,16 +823,7 @@ static void bt_stack_evt_handler(uint16_t event, void *param) {
   }
 
   // Restore saved BT volume (falls back to 64 / -15 dB if none stored)
-  {
-    uint8_t saved_vol;
-    if (settings_get_bt_volume(&saved_vol) == ESP_OK) {
-      s_avrc_volume = saved_vol;
-    }
-    float volume_db = ((float)s_avrc_volume / 127.0f) * 30.0f - 30.0f;
-    dac_set_volume(volume_db);
-    ESP_LOGI(TAG, "BT volume restored: %d/127 (%.1f dB)", s_avrc_volume,
-             volume_db);
-  }
+  bt_restore_saved_volume();
 
   ESP_LOGI(TAG, "BT A2DP sink ready, waiting for connections");
 }
@@ -742,16 +832,11 @@ static void bt_stack_evt_handler(uint16_t event, void *param) {
 /* Public API                                                                 */
 /* ========================================================================== */
 
-esp_err_t bt_a2dp_sink_init(const char *device_name,
-                            bt_a2dp_state_cb_t state_cb) {
-  s_state_cb = state_cb;
-
-  ESP_LOGI(TAG, "Initializing Bluetooth A2DP Sink: %s", device_name);
-
-  // Release BLE memory — we only need Classic BT
-  ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
-
-  // Initialize BT controller
+// Controller + Bluedroid bring-up.  Shared by first init and by resume, which
+// has to rebuild both because suspend deinitialises them to hand their task
+// stacks back to the internal-DRAM heap.  Unwinds itself on failure so the
+// caller never has to reason about a half-built stack.
+static esp_err_t bt_stack_up(void) {
   esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
   esp_err_t err = esp_bt_controller_init(&bt_cfg);
   if (err != ESP_OK) {
@@ -762,10 +847,10 @@ esp_err_t bt_a2dp_sink_init(const char *device_name,
   err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "BT controller enable failed: %s", esp_err_to_name(err));
+    esp_bt_controller_deinit();
     return err;
   }
 
-  // Initialize Bluedroid
   esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
 #ifndef CONFIG_BT_SSP_ENABLED
   bluedroid_cfg.ssp_en = false; // Disable SSP to force legacy PIN pairing
@@ -773,16 +858,40 @@ esp_err_t bt_a2dp_sink_init(const char *device_name,
   err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Bluedroid init failed: %s", esp_err_to_name(err));
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
     return err;
   }
 
   err = esp_bluedroid_enable();
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Bluedroid enable failed: %s", esp_err_to_name(err));
+    esp_bluedroid_deinit();
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
+    return err;
+  }
+  return ESP_OK;
+}
+
+esp_err_t bt_a2dp_sink_init(const char *device_name,
+                            bt_a2dp_state_cb_t state_cb) {
+  s_state_cb = state_cb;
+
+  ESP_LOGI(TAG, "Initializing Bluetooth A2DP Sink: %s", device_name);
+
+  // Release BLE memory — we only need Classic BT.  Irreversible, so it stays
+  // out of bt_stack_up() and is never repeated on resume.
+  ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
+
+  esp_err_t err = bt_stack_up();
+  if (err != ESP_OK) {
     return err;
   }
 
-  // Set device name
+  // Save the device name so it can be re-applied after a suspend/resume; the
+  // stack-up profile registration (bt_register_profiles) applies it.
+  snprintf(s_device_name, sizeof(s_device_name), "%s", device_name);
   esp_bt_gap_set_device_name(device_name);
 
   // Create the BT app task and event queue
@@ -812,7 +921,9 @@ bool bt_a2dp_sink_is_connected(void) {
 
 void bt_a2dp_sink_set_discoverable(bool discoverable) {
   s_bt_discoverable = discoverable;
-  if (s_connected) {
+  if (s_connected || s_bt_suspended) {
+    // Suspended: only the saved preference is updated; the scan mode is
+    // re-applied by bt_a2dp_sink_resume().
     return;
   }
   if (discoverable) {
@@ -822,6 +933,186 @@ void bt_a2dp_sink_set_discoverable(bool discoverable) {
     ESP_LOGI(TAG, "BT discoverable disabled");
     esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
   }
+}
+
+bool bt_a2dp_sink_is_suspended(void) {
+  return s_bt_suspended;
+}
+
+// Longest we will wait for the stack teardown to be reflected in the heap, and
+// how often we re-check.  Two consecutive identical readings end the wait.
+#define BT_REAP_TIMEOUT_MS 500
+#define BT_REAP_POLL_MS    10
+
+/* The deinit calls return before the memory is actually usable again: a task
+ * that deletes itself, or one pinned to the other core, has its stack and TCB
+ * freed by that core's idle task, and those blocks are what turn ~40 KB of
+ * free DRAM into an 11 KB largest block.  Callers suspend precisely to get a
+ * contiguous stack out of it, so wait for the reap to settle instead of
+ * handing back a heap that is still coming apart. */
+static void bt_wait_for_heap_reclaim(void) {
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  size_t previous = 0;
+  for (int waited = 0; waited < BT_REAP_TIMEOUT_MS; waited += BT_REAP_POLL_MS) {
+    vTaskDelay(pdMS_TO_TICKS(BT_REAP_POLL_MS));
+    size_t largest = heap_caps_get_largest_free_block(caps);
+    if (largest == previous) {
+      break;
+    }
+    previous = largest;
+  }
+  ESP_LOGI(TAG, "BT released: %u DRAM free, %u largest",
+           (unsigned)heap_caps_get_free_size(caps),
+           (unsigned)heap_caps_get_largest_free_block(caps));
+}
+
+static esp_err_t bt_suspend_locked(void) {
+  if (s_bt_suspended) {
+    return ESP_OK;
+  }
+  if (s_connected) {
+    // A phone is actively streaming over BT — don't pull the radio out from
+    // under it.  (Shouldn't happen while AirPlay is the active source.)
+    ESP_LOGW(TAG, "Not suspending BT: A2DP device connected");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  ESP_LOGI(TAG, "Suspending Bluetooth radio (freeing airtime for WiFi)");
+  // Stop accepting connections before tearing the radio down.
+  esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+
+  // Deregister profiles first so their L2CAP PSMs are removed cleanly (avoids
+  // the "PSM not found for deregistration" warnings during bluedroid disable).
+  bt_deinit_profiles();
+
+  // Re-check after tearing down the A2DP/AVRC profiles: a device may have
+  // completed its connection during the scan-mode/deinit window (between the
+  // initial s_connected check and here).  Now that the profiles are gone no
+  // new connection can complete, so if one did, abort the suspend and restore
+  // the profiles rather than disabling the radio out from under a live link.
+  if (s_connected) {
+    ESP_LOGW(TAG, "BT connected mid-suspend — aborting, restoring profiles");
+    bt_register_profiles();
+    bt_apply_scan_mode();
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  esp_err_t err = esp_bluedroid_disable();
+  if (err != ESP_OK) {
+    // Bluedroid is still enabled; re-register the profiles we just tore down
+    // so BT stays functional rather than being left half-dismantled.
+    ESP_LOGE(TAG, "bluedroid disable failed: %s — restoring profiles",
+             esp_err_to_name(err));
+    bt_register_profiles();
+    bt_apply_scan_mode();
+    return err;
+  }
+  err = esp_bt_controller_disable();
+  if (err != ESP_OK) {
+    // Roll bluedroid back up and re-register the profiles so BT is restored to
+    // a working, non-suspended state instead of being bricked until reboot.
+    ESP_LOGE(TAG, "controller disable failed: %s — rolling back",
+             esp_err_to_name(err));
+    if (esp_bluedroid_enable() == ESP_OK) {
+      bt_register_profiles();
+      bt_apply_scan_mode();
+    } else {
+      ESP_LOGE(TAG, "bluedroid re-enable failed during rollback — "
+                    "BT unavailable until reboot");
+    }
+    return err;
+  }
+
+  // Disabling only parks the radio.  The Bluedroid BTU/BTC and controller task
+  // stacks are internal DRAM and are returned only by deinit — which is the
+  // whole point of suspending, since AirPlay's receive and decode tasks need
+  // that DRAM and cannot allocate it from SPIRAM.
+  esp_bluedroid_deinit();
+  esp_bt_controller_deinit();
+
+  s_bt_suspended = true;
+  bt_wait_for_heap_reclaim();
+  return ESP_OK;
+}
+
+static esp_err_t bt_resume_locked(void) {
+  if (!s_bt_suspended) {
+    return ESP_OK;
+  }
+
+  ESP_LOGI(TAG, "Resuming Bluetooth radio");
+  esp_err_t err = bt_stack_up();
+  if (err != ESP_OK) {
+    return err;
+  }
+
+  s_bt_suspended = false;
+  // Re-register the profiles torn down in suspend, restore the connectable/
+  // discoverable state, and re-apply the saved BT volume to the DAC (AirPlay
+  // may have changed it) so post-resume A2DP starts at the right level.
+  bt_register_profiles();
+  bt_apply_scan_mode();
+  bt_restore_saved_volume();
+  return ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Suspend/resume mutate the Bluedroid stack (profile deinit/init, controller
+// enable/disable).  They must not run directly on the caller's (coex) task
+// because bt_app_task keeps dispatching A2DP/AVRC handlers — tearing the stack
+// down or rebuilding it under an in-flight callback races them.  Instead run
+// the operation on bt_app_task itself (the same serialised queue that stack-up
+// uses) and block the caller until it finishes, returning its result.
+// ---------------------------------------------------------------------------
+typedef struct {
+  esp_err_t (*fn)(void);
+  esp_err_t result;
+  SemaphoreHandle_t done;
+} bt_sync_op_t;
+
+// Only ever one op is in flight: bt_run_on_app_task blocks until it completes,
+// and its sole caller (the coex task) issues them serially.
+static bt_sync_op_t *s_pending_op;
+
+static void bt_sync_op_runner(uint16_t event, void *param) {
+  (void)event;
+  (void)param;
+  bt_sync_op_t *op = s_pending_op;
+  op->result = op->fn();
+  xSemaphoreGive(op->done);
+}
+
+static esp_err_t bt_run_on_app_task(esp_err_t (*fn)(void)) {
+  if (!s_bt_task_queue) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  // If somehow invoked from bt_app_task itself, run inline — dispatching to our
+  // own queue and then blocking on it would dead-lock.
+  if (xTaskGetCurrentTaskHandle() == s_bt_task_handle) {
+    return fn();
+  }
+
+  bt_sync_op_t op = {.fn = fn, .result = ESP_FAIL, .done = NULL};
+  op.done = xSemaphoreCreateBinary();
+  if (!op.done) {
+    return ESP_ERR_NO_MEM;
+  }
+  s_pending_op = &op;
+  if (!bt_app_work_dispatch(bt_sync_op_runner, 0, NULL, 0)) {
+    vSemaphoreDelete(op.done);
+    return ESP_FAIL;
+  }
+  xSemaphoreTake(op.done, portMAX_DELAY);
+  vSemaphoreDelete(op.done);
+  return op.result;
+}
+
+esp_err_t bt_a2dp_sink_suspend(void) {
+  return bt_run_on_app_task(bt_suspend_locked);
+}
+
+esp_err_t bt_a2dp_sink_resume(void) {
+  return bt_run_on_app_task(bt_resume_locked);
 }
 
 // ============================================================================
@@ -880,8 +1171,7 @@ void bt_a2dp_send_volume_up(void) {
     new_vol = 127;
   }
   s_avrc_volume = new_vol;
-  float volume_db = ((float)new_vol / 127.0f) * 30.0f - 30.0f;
-  dac_set_volume(volume_db);
+  bt_apply_volume(new_vol);
   notify_volume_changed();
   ESP_LOGI(TAG, "AVRCP: volume up -> %d/127", new_vol);
 }
@@ -894,8 +1184,7 @@ void bt_a2dp_send_volume_down(void) {
     new_vol = 0;
   }
   s_avrc_volume = new_vol;
-  float volume_db = ((float)new_vol / 127.0f) * 30.0f - 30.0f;
-  dac_set_volume(volume_db);
+  bt_apply_volume(new_vol);
   notify_volume_changed();
   ESP_LOGI(TAG, "AVRCP: volume down -> %d/127", new_vol);
 }

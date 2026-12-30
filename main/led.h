@@ -1,5 +1,9 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #pragma once
 
+#include "esp_err.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,7 +29,22 @@ void led_init(void);
 void led_audio_feed(const int16_t *pcm, size_t stereo_samples);
 
 /**
+ * The same, for audio already in 32-bit I2S words (CONFIG_I2S_32BIT_OUTPUT).
+ */
+void led_audio_feed_q31(const int32_t *pcm, size_t stereo_samples);
+
+/**
  * Set error state (e.g., speaker fault, decode failure).
  * Clears automatically on next playback state change.
  */
 void led_set_error(bool error);
+
+/**
+ * Set LED brightness (0–255). Persists to NVS and takes effect immediately.
+ */
+esp_err_t led_set_brightness(uint8_t brightness);
+
+/**
+ * Get current LED brightness (0–255).
+ */
+uint8_t led_get_brightness(void);
