@@ -6,8 +6,13 @@
 #include "board_common.h"
 #include "sdkconfig.h"
 
+#ifdef CONFIG_BOARD_SS_ALPHA
+#define BOARD_NAME        "SS-Alpha"
+#define BOARD_DESCRIPTION "ESP32-S3 with PCM5102A I2S DAC, SPI Ethernet"
+#else
 #define BOARD_NAME        "HiFi-ESP32"
 #define BOARD_DESCRIPTION "ESP32 with PCM5100 I2S DAC, SPI Ethernet"
+#endif
 
 // I2S configuration (PCM5100 — I2S input only, no I2C, no mute pin)
 #define BOARD_I2S_BCK_GPIO CONFIG_I2S_BCK_IO

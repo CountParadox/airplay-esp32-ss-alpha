@@ -114,6 +114,7 @@ nav:
       - Esparagus Audio Brick: boards/esparagus-audio-brick.md
       - Esparagus Audio Brick Dual: boards/esparagus-audio-brick-dual-dac.md
       - HiFi-ESP32: boards/hifi-esp32.md
+      - SS-Alpha: boards/ss-alpha.md
       - Loud-ESP32 and Esparagus Echo: boards/loud-esp32.md
       - Amped-ESP32: boards/amped-esp32.md
       - Louder-ESP32: boards/louder-esp32.md

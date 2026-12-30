@@ -96,6 +96,10 @@ menu "Board Configuration"
             bool "HiFi-ESP32-S3 (ESP32-S3, PCM5100)"
             depends on IDF_TARGET_ESP32S3
 
+        config BOARD_SS_ALPHA
+            bool "SS-Alpha (ESP32-S3, PCM5102A)"
+            depends on IDF_TARGET_ESP32S3
+
         config BOARD_HIFI_ESP32_S3_PLUS
             bool "HiFi-ESP32-S3-Plus (ESP32-S3, PCM5122)"
             depends on IDF_TARGET_ESP32S3
@@ -176,6 +180,7 @@ menu "Board Configuration"
         default "hifi-esp32-plus" if BOARD_AMPED_ESP32_PLUS
         default "hifi-esp32-plus" if BOARD_AMPED_ESP32_S3_PLUS
         default "hifi-esp32" if BOARD_HIFI_ESP32_S3
+        default "hifi-esp32" if BOARD_SS_ALPHA
         default "hifi-esp32" if BOARD_HIFI_ESPARAGUS_S3
         default "loud-esp32" if BOARD_LOUD_ESP32
         default "loud-esp32" if BOARD_LOUD_ESP32_S3
